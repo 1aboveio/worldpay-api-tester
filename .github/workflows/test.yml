@@ -1,8 +1,8 @@
 name: Test & E2E
 
 on:
-  push:
-    branches: [main, dev]
+  # Pull-request workflows are editable by forks. Keep the existing native
+  # checks here until runner admission can distinguish trusted definitions.
   pull_request:
     branches: [main]
 
@@ -37,7 +37,8 @@ jobs:
 
   e2e:
     name: Browser E2E
-    runs-on: ubuntu-latest
+    # Playwright 1.60.0 does not support Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs: unit
 
