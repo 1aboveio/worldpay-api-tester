@@ -1,0 +1,150 @@
+name: Test & E2E
+
+on:
+  push:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit Tests + Coverage
+    if: github.repository == '1aboveio/worldpay-api-tester'
+    runs-on: [self-hosted, linux, x64, docker]
+    timeout-minutes: 10
+    env:
+      DATABASE_URL: postgres://localhost:5432/test
+    steps:
+      - name: Clean reused workspace before checkout
+        run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: pnpm install --frozen-lockfile
+      - name: Generate Prisma client
+        run: pnpm --filter @repo/database db:generate
+      - name: Run unit tests with coverage
+        run: pnpm --filter @apps/gateway test:coverage
+
+  e2e:
+    name: Browser E2E
+    needs: unit
+    runs-on: [self-hosted, linux, x64, docker, medium]
+    timeout-minutes: 20
+    env:
+      # Playwright 1.60.0, matching the pnpm lockfile.
+      PLAYWRIGHT_IMAGE: mcr.microsoft.com/playwright@sha256:83242667eae970dbda3ef16f5dbb6256dfbc1b4fbec90c5133a224a246a62f88
+      PLAYWRIGHT_CONTAINER: worldpay-push-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: worldpay
+          POSTGRES_PASSWORD: worldpay
+          POSTGRES_DB: worldpay
+        # The browser joins this service's private namespace for port 3003.
+        ports:
+          - 127.0.0.1::5432
+        options: >-
+          --health-cmd "pg_isready -h /var/run/postgresql -U worldpay -d worldpay && pg_isready -h 127.0.0.1 -U worldpay -d worldpay"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Clean reused workspace before checkout
+        run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Configure the owned Postgres service
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: printf 'DATABASE_URL=postgres://worldpay:worldpay@127.0.0.1:%s/worldpay\n' "${POSTGRES_PORT:?}" >> "$GITHUB_ENV"
+
+      - name: Generate Prisma client
+        run: pnpm --filter @repo/database db:generate
+      - name: Run migrations
+        run: pnpm --filter @repo/database exec prisma db push --accept-data-loss
+
+      - name: Seed test data
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          HASH=$(node -e "const {createHash}=require('crypto'); console.log(createHash('sha256').update('sk_test_e2e').digest('hex'))")
+          docker exec -i "${POSTGRES_CONTAINER:?}" psql -h /var/run/postgresql -U worldpay -d worldpay \
+            -v ON_ERROR_STOP=1 -v hash="$HASH" <<'SQL'
+          INSERT INTO "Merchant" (id, name, entity, "payFacConfig", status, "createdAt", "updatedAt")
+          VALUES ('m_test', 'Test Merchant', 'test_entity', '{}', 'active', NOW(), NOW())
+          ON CONFLICT (id) DO NOTHING;
+          INSERT INTO "ApiKey" (id, "keyHash", prefix, "merchantId", "isActive", "createdAt", "updatedAt")
+          VALUES ('ak_test', :'hash', 'sk_test_', 'm_test', true, NOW(), NOW())
+          ON CONFLICT (id) DO NOTHING;
+          SQL
+
+      - name: Build app
+        run: pnpm --filter @apps/gateway build
+        env:
+          BETTER_AUTH_SECRET: ci-test-secret-at-least-32-chars-long
+
+      - name: Copy static assets for standalone
+        working-directory: apps/gateway
+        run: |
+          mkdir -p .next/standalone/apps/gateway/.next
+          cp -r .next/static .next/standalone/apps/gateway/.next/static
+
+      - name: Start server and run E2E
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          install -D "$(command -v node)" .ci-playwright-node/node
+          docker run --rm -i --name "$PLAYWRIGHT_CONTAINER" \
+            --network "container:${POSTGRES_CONTAINER:?}" \
+            --cpus 8 --memory 16g --shm-size 1g \
+            --user "$(id -u):$(id -g)" --security-opt label=disable \
+            --env HOME=/tmp --env CI=true --env PORT=3003 --env HOSTNAME=127.0.0.1 \
+            --env DATABASE_URL=postgres://worldpay:worldpay@127.0.0.1:5432/worldpay \
+            --env BETTER_AUTH_SECRET=ci-test-secret-at-least-32-chars-long!! \
+            --env BETTER_AUTH_URL=http://localhost:3003 \
+            --volume "${GITHUB_WORKSPACE:?}:/work" --workdir /work/apps/gateway \
+            "$PLAYWRIGHT_IMAGE" timeout --kill-after=15s 12m bash -se <<'BROWSER'
+          export PATH="/work/.ci-playwright-node:$PATH"
+          node .next/standalone/apps/gateway/server.js &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            kill -0 "$server"
+            if node -e 'fetch("http://127.0.0.1:3003", {signal: AbortSignal.timeout(1000)}).catch(() => process.exit(1))'; then break; fi
+            if [ "$attempt" -eq 30 ]; then echo "Worldpay test server did not become ready" >&2; exit 1; fi
+            sleep 1
+          done
+          npx playwright test --workers=2 --config=playwright.config.ts
+          BROWSER
+
+      - name: Remove the owned browser container
+        if: always()
+        run: podman rm -f --ignore "$PLAYWRIGHT_CONTAINER"
+
+      - name: Upload E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results
+          path: apps/gateway/test-results/
+          retention-days: 7

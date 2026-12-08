@@ -1,8 +1,8 @@
 name: Test & E2E
 
 on:
-  push:
-    branches: [main, dev]
+  # Pull-request workflows are editable by forks. Keep the existing native
+  # checks here until runner admission can distinguish trusted definitions.
   pull_request:
     branches: [main]
 
