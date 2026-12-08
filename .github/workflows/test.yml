@@ -44,7 +44,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:17
         env:
           POSTGRES_USER: worldpay
           POSTGRES_PASSWORD: worldpay
