@@ -8,6 +8,8 @@ on:
 
 jobs:
   unit:
+    # Canonical dev pushes run the fleet workflow. Fork pushes and PRs keep their original jobs.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/dev' || github.repository != '1aboveio/worldpay-api-tester'
     name: Unit Tests + Coverage
     runs-on: ubuntu-latest
     timeout-minutes: 10
